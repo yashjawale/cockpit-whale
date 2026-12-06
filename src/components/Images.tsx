@@ -14,7 +14,6 @@ import { Divider } from "@patternfly/react-core/dist/esm/components/Divider";
 import { DropdownItem } from '@patternfly/react-core/dist/esm/components/Dropdown';
 import { ExpandableSection } from "@patternfly/react-core/dist/esm/components/ExpandableSection";
 import { Label } from "@patternfly/react-core/dist/esm/components/Label";
-import { Spinner } from "@patternfly/react-core/dist/esm/components/Spinner";
 import { Flex, FlexItem } from "@patternfly/react-core/dist/esm/layouts/Flex";
 import { cellWidth, SortByDirection } from '@patternfly/react-table';
 import { KebabDropdown } from "cockpit-components-dropdown.jsx";
@@ -570,7 +569,7 @@ const Images = ({ images, imageContainerList, onAddNotification, textFilter, own
                         <span className="image-name">{image_name(image)}</span>
                         {isLocalImage(image) && <Badge isRead className="ct-badge-image-local">{_("local")}</Badge>}
                         {isImageUpdating(image)
-                            ? <Label color="blue" isCompact icon={<Spinner size="sm" />} className="ct-badge-image-update">{_("Update in progress")}</Label>
+                            ? <Label color="purple" isCompact className="ct-badge-image-update">{_("Update in progress")}</Label>
                             : updates[image.key] && <Label color="orange" isCompact className="ct-badge-image-update">{_("Update available")}</Label>}
                     </>
                 ),
