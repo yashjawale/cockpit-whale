@@ -7,6 +7,8 @@
 import type { JsonObject, JsonValue } from "cockpit";
 import cockpit from "cockpit";
 
+import * as python from "../../pkg/lib/python.ts";
+import hubDigestScript from "./hub-digest.py";
 import { type Connection, type MonitorCallback } from "./rest.ts";
 
 import type { DockerContainer, DockerImage, ImageHistoryLayer, ImageSearchResult } from "./types.ts";
@@ -347,22 +349,84 @@ export const searchImages = (con: Connection, term: string): Promise<ImageSearch
     dockerJson(con, "images/search", "GET", { term })
             .then(reply => reply as unknown as ImageSearchResult[]);
 
+/** Rejection of a registry digest lookup because the registry answered 429 (rate limited) */
+export class RateLimitedError extends Error {
+    constructor() {
+        super("registry rate limit reached");
+        this.name = "RateLimitedError";
+    }
+}
+
+/** Exit codes of hub-digest.py */
+const HUB_EXIT_RATE_LIMITED = 10;
+const HUB_EXIT_NOT_FOUND = 11;
+
+/** Manifest media types, so that multi-arch images resolve to their index digest like RepoDigests */
+const MANIFEST_ACCEPT = [
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+].join(", ");
+
+/**
+ * Split an image reference into Docker Hub repository and tag.
+ *
+ * @param ref Image reference in the form name[:tag] as reported by the daemon
+ * @returns The Hub repository and tag, or null for other registries and unusual references
+ */
+const parseHubReference = (ref: string): { repo: string, tag: string } | null => {
+    const match = /^(?:docker\.io\/)?([a-z0-9][a-z0-9._-]*(?:\/[a-z0-9][a-z0-9._-]*)*):([\w][\w.-]{0,127})$/.exec(ref);
+    if (!match)
+        return null;
+    const name = match[1];
+    const [first] = name.split("/");
+    // a first component with a dot, port or "localhost" is another registry
+    if (name.includes("/") && (first.includes(".") || first === "localhost") && !ref.startsWith("docker.io/"))
+        return null;
+    return { repo: name.includes("/") ? name : `library/${name}`, tag: match[2] };
+};
+
 /**
  * Fetch the current digest of an image reference from its registry.
  *
- * Uses the docker CLI's buildx plugin to resolve the image's current digest
- * without pulling it. Comparing this digest with the digests recorded in the
- * local image's RepoDigests reveals whether a mutable tag like "latest" has
- * moved, i.e. whether an update is available. Requires the docker CLI and the
- * buildx plugin on the host; the promise rejects when they are missing, the
- * tag does not exist in the registry or the registry cannot be reached.
+ * Docker Hub references are resolved with a HEAD request (through python3 on
+ * the host), which Docker Hub does not count against its anonymous pull limit.
+ * Other registries, hosts without python3, and unexpected lookup errors fall
+ * back to the docker CLI's buildx plugin, which fetches manifests and
+ * therefore costs pulls.
+ * Comparing the digest with the local image's RepoDigests reveals whether a
+ * mutable tag like "latest" has moved, i.e. whether an update is available.
+ *
+ * The promise rejects with a RateLimitedError when the registry answers 429,
+ * and with another error when the tag does not exist, is private, or the
+ * registry cannot be reached.
  *
  * @param ref Image reference in the form name[:tag]
  * @returns A promise resolving to the current digest of the reference
  */
-export const checkImageUpdate = (ref: string): Promise<string> =>
-    cockpit.spawn(["docker", "buildx", "imagetools", "inspect", "--format", "{{.Manifest.Digest}}", ref], { err: "ignore" })
-            .then(output => output.trim());
+export const checkImageUpdate = (ref: string): Promise<string> => {
+    const buildx = () =>
+        cockpit.spawn(["docker", "buildx", "imagetools", "inspect", "--format", "{{.Manifest.Digest}}", ref], { err: "ignore" })
+                .then(output => output.trim());
+
+    const hub = parseHubReference(ref);
+    if (hub === null)
+        return buildx();
+
+    return python.spawn(hubDigestScript, [hub.repo, hub.tag, MANIFEST_ACCEPT], { err: "ignore" })
+            .then(output => output.trim())
+            .catch((ex: python.PythonExitStatus) => {
+                if (ex.exit_status === HUB_EXIT_RATE_LIMITED)
+                    return Promise.reject(new RateLimitedError());
+                // the image is private or missing; buildx would only fail the same way
+                if (ex.exit_status === HUB_EXIT_NOT_FOUND)
+                    return Promise.reject(ex);
+                // python is unavailable or the HEAD lookup failed for another reason
+                // (no CA bundle, proxy, network): use the slower, pull-counting path
+                return buildx();
+            });
+};
 
 /**
  * Remove all unused images, not just dangling ones.
